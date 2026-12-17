@@ -1,197 +1,120 @@
 #!/usr/bin/env node
-// healthmanager MCP server — stdio transport
-// Authenticate with email+password, then CRUD people & files.
+// healthmanager MCP — stdio bridge to the remote MCP server at <HEALTHMANAGER_URL>/mcp.
+//
+// Most clients can connect to https://health.beenex.company/mcp directly (Streamable HTTP)
+// with an "Authorization: Bearer hm_…" header. Use this bridge for clients that only speak
+// stdio, or to upload files from local disk: it adds a `file_path` argument to upload_file.
+//
+// Auth: HEALTHMANAGER_API_KEY (preferred, create one in the app under "agents"),
+// or HEALTHMANAGER_EMAIL + HEALTHMANAGER_PASSWORD.
+// No dependencies; needs Node 18+.
 
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { z } from "zod";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readFile } from "node:fs/promises";
+import { basename, resolve } from "node:path";
+import { createInterface } from "node:readline";
 
-const BASE = process.env.HEALTHMANAGER_URL || "https://health.beenex.company";
+const BASE = (process.env.HEALTHMANAGER_URL || "https://health.beenex.company").replace(/\/+$/, "");
+const API_KEY = process.env.HEALTHMANAGER_API_KEY;
 const EMAIL = process.env.HEALTHMANAGER_EMAIL;
 const PASSWORD = process.env.HEALTHMANAGER_PASSWORD;
 
-let sessionCookie = null;
+let token = API_KEY || null;
 
-// ── HTTP helpers ──
-
-async function api(method, path, body, isFormData = false) {
-  const headers = {};
-  if (sessionCookie) headers["Cookie"] = `session=${sessionCookie}`;
-  if (body && !isFormData) headers["Content-Type"] = "application/json";
-
-  const opts = { method, headers };
-  if (body) opts.body = isFormData ? body : JSON.stringify(body);
-
-  const res = await fetch(`${BASE}${path}`, opts);
-
-  // Grab session cookie from Set-Cookie
-  const setCookie = res.headers.get("set-cookie");
-  if (setCookie) {
-    const match = setCookie.match(/session=([^;]+)/);
-    if (match && match[1]) sessionCookie = match[1];
-  }
-
-  const text = await res.text();
-  let data;
-  try { data = JSON.parse(text); } catch { data = text; }
-
-  if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}: ${text.slice(0, 200)}`);
-  }
-  return data;
+function log(...args) {
+  process.stderr.write(`[healthmanager-mcp] ${args.join(" ")}\n`);
 }
 
-async function ensureAuth() {
-  if (sessionCookie) {
-    // Verify session is still valid
-    try {
-      await api("GET", "/api/auth/me");
-      return;
-    } catch {
-      sessionCookie = null;
+async function login() {
+  if (!EMAIL || !PASSWORD) {
+    throw new Error("Set HEALTHMANAGER_API_KEY (or HEALTHMANAGER_EMAIL and HEALTHMANAGER_PASSWORD).");
+  }
+  const res = await fetch(`${BASE}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: EMAIL, password: PASSWORD }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.token) throw new Error(data.error || `login failed: HTTP ${res.status}`);
+  token = data.token;
+}
+
+async function forward(message, retried = false) {
+  if (!token) await login();
+  const res = await fetch(`${BASE}/mcp`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(message),
+  });
+  if (res.status === 401 && !API_KEY && !retried) {
+    token = null;
+    return forward(message, true);
+  }
+  if (res.status === 202 || res.status === 204) return null;
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(`HTTP ${res.status}: ${text.slice(0, 300)}`);
+  }
+}
+
+// upload_file gains a local `file_path` argument, sent to the server as content_base64.
+function patchToolsList(response) {
+  const tools = response?.result?.tools;
+  const upload = tools?.find((t) => t.name === "upload_file");
+  if (upload) {
+    upload.description += " Through this local bridge you can also pass file_path: an absolute path to a file on this machine.";
+    upload.inputSchema.properties.file_path = { type: "string", description: "Absolute path of a local file to upload" };
+    upload.inputSchema.required = ["person_id"];
+  }
+  return response;
+}
+
+async function patchUpload(message) {
+  const args = message.params?.arguments;
+  if (message.method !== "tools/call" || message.params?.name !== "upload_file" || !args?.file_path) return message;
+  const abs = resolve(args.file_path);
+  const bytes = await readFile(abs);
+  const { file_path: _ignored, ...rest } = args;
+  return {
+    ...message,
+    params: { ...message.params, arguments: { filename: basename(abs), ...rest, content_base64: bytes.toString("base64") } },
+  };
+}
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+async function handle(line) {
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return send({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+  }
+  const id = message.id ?? null;
+  try {
+    const outgoing = await patchUpload(message);
+    let response = await forward(outgoing);
+    if (message.method === "tools/list") response = patchToolsList(response);
+    if (response && message.id !== undefined) send(response);
+  } catch (err) {
+    if (message.id === undefined) return log(err.message);
+    if (message.method === "tools/call") {
+      send({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true } });
+    } else {
+      send({ jsonrpc: "2.0", id, error: { code: -32603, message: err.message } });
     }
   }
-
-  if (!EMAIL || !PASSWORD) {
-    throw new Error(
-      "Set HEALTHMANAGER_EMAIL and HEALTHMANAGER_PASSWORD environment variables."
-    );
-  }
-
-  await api("POST", "/api/auth/login", { email: EMAIL, password: PASSWORD });
 }
 
-// ── MCP server ──
-
-const server = new McpServer({
-  name: "healthmanager",
-  version: "1.0.0",
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  if (line.trim()) handle(line);
 });
-
-// -- list_people --
-server.tool("list_people", "List all people in healthmanager.", {}, async () => {
-  await ensureAuth();
-  const people = await api("GET", "/api/people");
-  return {
-    content: [{ type: "text", text: JSON.stringify(people, null, 2) }],
-  };
-});
-
-// -- create_person --
-server.tool(
-  "create_person",
-  "Add a new person to track medical files for.",
-  { name: z.string().describe("The person's name") },
-  async ({ name }) => {
-    await ensureAuth();
-    const person = await api("POST", "/api/people", { name });
-    return {
-      content: [{ type: "text", text: JSON.stringify(person, null, 2) }],
-    };
-  }
-);
-
-// -- delete_person --
-server.tool(
-  "delete_person",
-  "Delete a person and all their files.",
-  { person_id: z.string().describe("The person's ID") },
-  async ({ person_id }) => {
-    await ensureAuth();
-    const result = await api("DELETE", `/api/people/${person_id}`);
-    return {
-      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-    };
-  }
-);
-
-// -- list_files --
-server.tool(
-  "list_files",
-  "List all files for a person.",
-  { person_id: z.string().describe("The person's ID") },
-  async ({ person_id }) => {
-    await ensureAuth();
-    const files = await api("GET", `/api/people/${person_id}/files`);
-    return {
-      content: [{ type: "text", text: JSON.stringify(files, null, 2) }],
-    };
-  }
-);
-
-// -- upload_file --
-server.tool(
-  "upload_file",
-  "Upload a medical file (from local disk) for a person.",
-  {
-    person_id: z.string().describe("The person's ID"),
-    file_path: z.string().describe("Absolute path to the file on disk"),
-  },
-  async ({ person_id, file_path }) => {
-    await ensureAuth();
-
-    const absPath = resolve(file_path);
-    const buf = readFileSync(absPath);
-    const filename = absPath.split("/").pop() || "file";
-
-    // Determine content type from extension
-    const ext = filename.split(".").pop()?.toLowerCase();
-    const mimeMap = {
-      pdf: "application/pdf",
-      png: "image/png",
-      jpg: "image/jpeg",
-      jpeg: "image/jpeg",
-      gif: "image/gif",
-      webp: "image/webp",
-      svg: "image/svg+xml",
-      txt: "text/plain",
-      doc: "application/msword",
-      docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    };
-    const contentType = mimeMap[ext] || "application/octet-stream";
-
-    const blob = new Blob([buf], { type: contentType });
-    const form = new FormData();
-    form.append("file", blob, filename);
-
-    const result = await api("POST", `/api/people/${person_id}/files`, form, true);
-    return {
-      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-    };
-  }
-);
-
-// -- download_file --
-server.tool(
-  "download_file",
-  "Get the download URL for a file (opens in browser).",
-  { file_id: z.string().describe("The file's ID") },
-  async ({ file_id }) => {
-    await ensureAuth();
-    const url = `${BASE}/api/files/${file_id}/download`;
-    return {
-      content: [{ type: "text", text: `Download URL: ${url}` }],
-    };
-  }
-);
-
-// -- delete_file --
-server.tool(
-  "delete_file",
-  "Delete a medical file.",
-  { file_id: z.string().describe("The file's ID") },
-  async ({ file_id }) => {
-    await ensureAuth();
-    const result = await api("DELETE", `/api/files/${file_id}`);
-    return {
-      content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
-    };
-  }
-);
-
-// ── Start ──
-
-const transport = new StdioServerTransport();
-await server.connect(transport);
+log(`bridging stdio to ${BASE}/mcp`);

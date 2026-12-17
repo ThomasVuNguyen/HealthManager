@@ -1,12 +1,13 @@
 {
   "name": "healthmanager-mcp",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
+  "description": "stdio bridge to the healthmanager remote MCP server",
   "bin": {
     "healthmanager-mcp": "./server.mjs"
   },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.12.1"
+  "engines": {
+    "node": ">=18"
   }
 }

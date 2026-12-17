@@ -3,25 +3,24 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#000000" />
   <title>healthmanager</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
 
   <!-- auth screen -->
-  <div class="auth-screen" id="authScreen">
+  <div class="auth-screen" id="authScreen" style="display: none;">
     <div class="auth-box">
       <div class="logo" style="margin-bottom: 12px; font-size: 1.5rem;">✚ healthmanager</div>
       <p class="auth-sub">keep your medical files in one place.</p>
-
       <div class="auth-tabs">
-        <button class="chip active" id="loginTab">login</button>
-        <button class="chip" id="registerTab">register</button>
+        <button class="chip active" id="loginTab" type="button">login</button>
+        <button class="chip" id="registerTab" type="button">register</button>
       </div>
-
-      <form id="authForm" autocomplete="off">
-        <input type="email" id="authEmail" placeholder="email" required />
-        <input type="password" id="authPassword" placeholder="password" required />
+      <form id="authForm" autocomplete="on">
+        <input type="email" id="authEmail" placeholder="email" autocomplete="username" required />
+        <input type="password" id="authPassword" placeholder="password" autocomplete="current-password" required />
         <div class="auth-error" id="authError"></div>
         <button type="submit" class="btn-primary auth-submit" id="authSubmit">login</button>
       </form>
@@ -35,55 +34,135 @@
       <span class="user-email" id="userEmail"></span>
     </div>
     <div class="header-right">
-      <button class="btn-secondary" id="logoutBtn">logout</button>
-      <button class="btn-primary" id="addPersonBtn">+ add person</button>
+      <button class="btn-ghost btn-sm" id="agentsBtn" type="button" title="connect ai agents (mcp)">agents</button>
+      <button class="btn-ghost btn-sm" id="logoutBtn" type="button">logout</button>
+      <button class="btn-primary btn-sm" id="addPersonBtn" type="button">+ person</button>
     </div>
   </header>
 
   <!-- main -->
   <main class="main" id="appMain" style="display: none;">
-    <!-- person chips -->
     <div class="person-chips" id="personChips"></div>
 
-    <!-- upload zone -->
-    <div class="upload-zone" id="uploadZone">
+    <div class="person-bar" id="personBar">
+      <div>
+        <h2 id="personBarName"></h2>
+        <div class="notes" id="personBarNotes"></div>
+      </div>
+      <div class="actions">
+        <button class="btn-ghost btn-sm" id="editPersonBtn" type="button">edit</button>
+        <button class="btn-danger btn-sm" id="deletePersonBtn" type="button">delete</button>
+      </div>
+    </div>
+
+    <div class="upload-zone" id="uploadZone" role="button" tabindex="0">
       <span class="upload-icon">↑</span>
-      <p>drag files here or click to upload.</p>
+      <p id="uploadText">drag files here or click to upload.</p>
     </div>
-    <input type="file" class="file-input" id="fileInput" multiple />
+    <input type="file" hidden id="fileInput" multiple />
 
-    <!-- file grid -->
+    <div class="toolbar" id="toolbar">
+      <input class="input" type="search" id="searchInput" placeholder="search files and notes" />
+      <span class="count" id="fileCount"></span>
+    </div>
+
     <div class="file-grid" id="fileGrid"></div>
-
-    <!-- empty state -->
-    <div class="empty-state" id="emptyState">
-      no files yet. add someone and start uploading.
-    </div>
+    <div class="empty-state" id="emptyState"></div>
   </main>
 
-  <!-- add person modal -->
-  <div class="modal-overlay" id="modalOverlay">
-    <div class="modal">
-      <h2>add a person</h2>
-      <input type="text" id="personNameInput" placeholder="name" autocomplete="off" />
+  <!-- person modal (add / edit) -->
+  <div class="modal-overlay" id="personModal">
+    <form class="modal" id="personForm">
+      <h2 id="personModalTitle">add a person</h2>
+      <div class="field">
+        <label for="personNameInput">name</label>
+        <input type="text" id="personNameInput" placeholder="name" autocomplete="off" required />
+      </div>
+      <div class="field">
+        <label for="personNotesInput">notes</label>
+        <textarea id="personNotesInput" placeholder="date of birth, conditions, allergies, doctors…"></textarea>
+      </div>
       <div class="modal-actions">
-        <button class="btn-secondary" id="modalCancel">cancel</button>
-        <button class="btn-primary" id="modalAdd">add</button>
+        <button class="btn-ghost" id="personCancel" type="button">cancel</button>
+        <button class="btn-primary" id="personSave" type="submit">save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- agents (mcp) modal -->
+  <div class="modal-overlay" id="agentsModal">
+    <div class="modal wide">
+      <h2>connect ai agents</h2>
+      <p class="sub">give claude, cursor or any mcp client full read/write access to people, files and notes. each agent gets its own key, which you can revoke any time.</p>
+
+      <div class="section-title">mcp endpoint</div>
+      <div class="code-row">
+        <div class="code" id="mcpUrl"></div>
+        <button class="btn-ghost btn-sm" data-copy="#mcpUrl" type="button">copy</button>
+      </div>
+
+      <div id="keyReveal"></div>
+
+      <div class="section-title">api keys</div>
+      <ul class="key-list" id="keyList"></ul>
+      <form class="create-key" id="createKeyForm">
+        <input class="input" id="keyNameInput" placeholder="key name, e.g. claude code" autocomplete="off" required />
+        <button class="btn-primary btn-sm" type="submit">create key</button>
+      </form>
+
+      <div class="modal-actions" style="margin-top: 24px;">
+        <button class="btn-ghost" id="agentsClose" type="button">close</button>
       </div>
     </div>
   </div>
 
-  <!-- file preview modal -->
-  <div class="modal-overlay" id="previewOverlay">
-    <div class="preview-modal">
-      <div class="preview-header">
-        <span class="preview-filename" id="previewFilename"></span>
-        <div class="preview-actions">
-          <a class="btn-secondary btn-sm" id="previewDownload" href="#" target="_blank">download</a>
-          <button class="btn-secondary btn-sm" id="previewClose">×</button>
-        </div>
+  <!-- file viewer -->
+  <div class="viewer" id="viewer" role="dialog" aria-modal="true" aria-labelledby="viewerName">
+    <div class="viewer-bar">
+      <div class="viewer-nav">
+        <button class="btn-ghost btn-icon" id="viewerPrev" type="button" title="previous (←)">‹</button>
+        <button class="btn-ghost btn-icon" id="viewerNext" type="button" title="next (→)">›</button>
       </div>
-      <div class="preview-body" id="previewBody"></div>
+      <div class="viewer-title">
+        <div class="name" id="viewerName"></div>
+        <div class="sub" id="viewerSub"></div>
+      </div>
+      <div class="viewer-actions">
+        <a class="btn-ghost btn-sm hide-sm" id="viewerOpen" href="#" target="_blank" rel="noopener">open</a>
+        <a class="btn-ghost btn-sm" id="viewerDownload" href="#">download</a>
+        <button class="btn-ghost btn-sm" id="viewerInfo" type="button" title="details (i)">info</button>
+        <button class="btn-ghost btn-icon" id="viewerClose" type="button" title="close (esc)">×</button>
+      </div>
+    </div>
+    <div class="viewer-tools" id="viewerTools"></div>
+    <div class="viewer-body">
+      <div class="viewer-stage" id="viewerStage"></div>
+      <aside class="side-panel" id="sidePanel">
+        <form id="fileForm">
+          <div class="field">
+            <label for="fileNameInput">file name</label>
+            <input id="fileNameInput" autocomplete="off" required />
+          </div>
+          <div class="field">
+            <label for="filePersonInput">person</label>
+            <select id="filePersonInput"></select>
+          </div>
+          <div class="field">
+            <label for="fileNotesInput">notes</label>
+            <textarea id="fileNotesInput" placeholder="what is this? dates, findings, doctor…"></textarea>
+          </div>
+          <div class="row">
+            <button class="btn-primary btn-sm" type="submit">save</button>
+          </div>
+          <div class="status" id="fileStatus"></div>
+        </form>
+        <hr />
+        <dl id="fileFacts"></dl>
+        <div class="row">
+          <button class="btn-ghost btn-sm" id="copyLinkBtn" type="button">copy link</button>
+          <button class="btn-danger btn-sm" id="deleteFileBtn" type="button">delete file</button>
+        </div>
+      </aside>
     </div>
   </div>
 

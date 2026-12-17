@@ -1,389 +1,274 @@
-interface Env {
-  DB: D1Database;
-  BUCKET: R2Bucket;
-}
+import { AuthUser, Env, HttpError, corsHeaders, errorResponse, json } from "./env";
+import {
+  authenticate,
+  clearSessionCookie,
+  createApiKey,
+  createSession,
+  deleteApiKey,
+  getTokenFromRequest,
+  hashPassword,
+  listApiKeys,
+} from "./auth";
+import * as data from "./data";
+import { handleMcp } from "./mcp";
 
-function corsHeaders(): Record<string, string> {
-  return {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-  };
-}
-
-function json(data: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: {
-      "Content-Type": "application/json",
-      ...corsHeaders(),
-      ...extraHeaders,
-    },
-  });
-}
-
-function errorResponse(message: string, status = 400): Response {
-  return json({ error: message }, status);
-}
-
-// Simple path matcher: returns params or null
-function matchRoute(
-  method: string,
-  pattern: string,
-  req: { method: string; pathname: string }
-): Record<string, string> | null {
+function matchRoute(method: string, pattern: string, req: { method: string; pathname: string }): Record<string, string> | null {
   if (req.method !== method) return null;
-
   const patternParts = pattern.split("/").filter(Boolean);
   const pathParts = req.pathname.split("/").filter(Boolean);
-
   if (patternParts.length !== pathParts.length) return null;
-
   const params: Record<string, string> = {};
   for (let i = 0; i < patternParts.length; i++) {
-    if (patternParts[i].startsWith(":")) {
-      params[patternParts[i].slice(1)] = pathParts[i];
-    } else if (patternParts[i] !== pathParts[i]) {
-      return null;
-    }
+    if (patternParts[i].startsWith(":")) params[patternParts[i].slice(1)] = decodeURIComponent(pathParts[i]);
+    else if (patternParts[i] !== pathParts[i]) return null;
   }
   return params;
 }
 
-// ── Auth helpers ──
-
-async function hashPassword(password: string, salt: string): Promise<string> {
-  const encoder = new TextEncoder();
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(password),
-    "PBKDF2",
-    false,
-    ["deriveBits"]
-  );
-  const bits = await crypto.subtle.deriveBits(
-    {
-      name: "PBKDF2",
-      salt: encoder.encode(salt),
-      iterations: 100000,
-      hash: "SHA-256",
-    },
-    keyMaterial,
-    256
-  );
-  return btoa(String.fromCharCode(...new Uint8Array(bits)));
-}
-
-function generateToken(): string {
-  const bytes = new Uint8Array(32);
-  crypto.getRandomValues(bytes);
-  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
-function getTokenFromRequest(request: Request): string | null {
-  // Check Authorization header first
-  const auth = request.headers.get("Authorization");
-  if (auth?.startsWith("Bearer ")) {
-    return auth.slice(7);
+async function readJson<T>(request: Request): Promise<T> {
+  try {
+    return (await request.json()) as T;
+  } catch {
+    throw new HttpError(400, "invalid JSON body");
   }
-  // Check cookie
-  const cookie = request.headers.get("Cookie") || "";
-  const match = cookie.match(/(?:^|;\s*)session=([^;]+)/);
-  return match ? match[1] : null;
-}
-
-async function getSessionUser(token: string | null, env: Env): Promise<Record<string, unknown> | null> {
-  if (!token) return null;
-  const session = await env.DB.prepare(
-    "SELECT s.*, u.email, u.id as user_id FROM sessions s JOIN users u ON s.user_id = u.id WHERE s.token = ? AND s.expires_at > datetime('now')"
-  ).bind(token).first();
-  return session;
 }
 
 // ── Auth handlers ──
 
 async function register(request: Request, env: Env): Promise<Response> {
-  const body = await request.json<{ email?: string; password?: string }>();
+  const body = await readJson<{ email?: string; password?: string }>(request);
   const email = body.email?.trim().toLowerCase();
   const password = body.password;
-
-  if (!email || !password) {
-    return errorResponse("email and password are required");
-  }
-  if (password.length < 6) {
-    return errorResponse("password must be at least 6 characters");
-  }
-
-  // Check if email already exists
+  if (!email || !password) return errorResponse("email and password are required");
+  if (password.length < 6) return errorResponse("password must be at least 6 characters");
   const existing = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
-  if (existing) {
-    return errorResponse("email already registered");
-  }
+  if (existing) return errorResponse("email already registered");
 
   const id = crypto.randomUUID();
   const salt = crypto.randomUUID();
-  const hash = await hashPassword(password, salt);
-
   await env.DB.prepare("INSERT INTO users (id, email, password_hash, salt) VALUES (?, ?, ?, ?)")
-    .bind(id, email, hash, salt)
+    .bind(id, email, await hashPassword(password, salt), salt)
     .run();
-
-  // Auto-login: create session
-  const token = generateToken();
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(); // 30 days
-  await env.DB.prepare("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(token, id, expiresAt)
-    .run();
-
-  return json(
-    { user: { id, email } },
-    201,
-    { "Set-Cookie": `session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 60 * 60}` }
-  );
+  const session = await createSession(id, env);
+  return json({ user: { id, email } }, 201, { "Set-Cookie": session.cookie });
 }
 
 async function login(request: Request, env: Env): Promise<Response> {
-  const body = await request.json<{ email?: string; password?: string }>();
+  const body = await readJson<{ email?: string; password?: string }>(request);
   const email = body.email?.trim().toLowerCase();
   const password = body.password;
-
-  if (!email || !password) {
-    return errorResponse("email and password are required");
-  }
-
-  const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first();
-  if (!user) {
+  if (!email || !password) return errorResponse("email and password are required");
+  const user = await env.DB.prepare("SELECT * FROM users WHERE email = ?").bind(email).first<Record<string, string>>();
+  if (!user || (await hashPassword(password, user.salt)) !== user.password_hash) {
     return errorResponse("invalid email or password", 401);
   }
-
-  const hash = await hashPassword(password, user.salt as string);
-  if (hash !== user.password_hash) {
-    return errorResponse("invalid email or password", 401);
-  }
-
-  const token = generateToken();
-  const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-  await env.DB.prepare("INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)")
-    .bind(token, user.id as string, expiresAt)
-    .run();
-
-  return json(
-    { user: { id: user.id, email: user.email } },
-    200,
-    { "Set-Cookie": `session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 24 * 60 * 60}` }
-  );
+  const session = await createSession(user.id, env);
+  // token is returned for programmatic clients (e.g. the stdio MCP bridge).
+  return json({ user: { id: user.id, email: user.email }, token: session.token }, 200, { "Set-Cookie": session.cookie });
 }
 
 async function logout(request: Request, env: Env): Promise<Response> {
   const token = getTokenFromRequest(request);
-  if (token) {
-    await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
-  }
-  return json(
-    { success: true },
-    200,
-    { "Set-Cookie": "session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" }
-  );
+  if (token && !token.startsWith("hm_")) await env.DB.prepare("DELETE FROM sessions WHERE token = ?").bind(token).run();
+  return json({ success: true }, 200, { "Set-Cookie": clearSessionCookie() });
 }
 
-async function getMe(request: Request, env: Env): Promise<Response> {
-  const token = getTokenFromRequest(request);
-  const session = await getSessionUser(token, env);
-  if (!session) {
-    return errorResponse("not authenticated", 401);
-  }
-  return json({ user: { id: session.user_id, email: session.email } });
+// ── File serving ──
+
+const INLINE_SAFE = /^(application\/pdf|image\/(png|jpe?g|gif|webp|avif|bmp|heic|heif|tiff)|audio\/|video\/|text\/(plain|csv|tab-separated-values|markdown|calendar|yaml)|application\/json)/;
+
+function contentDisposition(kind: "inline" | "attachment", filename: string): string {
+  const ascii = filename.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
+  return `${kind}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
-// ── People handlers ──
+async function serveFile(file: data.FileMeta, request: Request, env: Env, forceDownload: boolean): Promise<Response> {
+  const range = request.headers.get("Range");
+  const obj = await env.BUCKET.get(file.r2_key, range ? { range: request.headers } : undefined);
+  if (!obj) return errorResponse("File not found in storage", 404);
 
-async function listPeople(env: Env): Promise<Response> {
-  const result = await env.DB.prepare("SELECT * FROM people ORDER BY created_at DESC").all();
-  return json(result.results);
+  const ct = file.content_type || "application/octet-stream";
+  const inline = !forceDownload && INLINE_SAFE.test(ct);
+  const headers: Record<string, string> = {
+    // Active content (html, svg, xml…) is never rendered in our origin.
+    "Content-Type": inline ? (ct.startsWith("text/") ? `${ct}; charset=utf-8` : ct) : forceDownload ? ct : "application/octet-stream",
+    "Content-Disposition": contentDisposition(inline ? "inline" : "attachment", file.filename),
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "private, max-age=300",
+    "Accept-Ranges": "bytes",
+    ...corsHeaders(),
+  };
+  if (ct !== "application/pdf") headers["Content-Security-Policy"] = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+
+  const r = (obj as R2ObjectBody).range as { offset?: number; length?: number } | undefined;
+  if (range && r && r.offset !== undefined) {
+    const length = r.length ?? obj.size - r.offset;
+    headers["Content-Range"] = `bytes ${r.offset}-${r.offset + length - 1}/${obj.size}`;
+    headers["Content-Length"] = String(length);
+    return new Response((obj as R2ObjectBody).body, { status: 206, headers });
+  }
+  headers["Content-Length"] = String(obj.size);
+  return new Response((obj as R2ObjectBody).body, { headers });
 }
 
-async function createPerson(request: Request, env: Env): Promise<Response> {
-  const body = await request.json<{ name?: string }>();
-  if (!body.name || typeof body.name !== "string" || body.name.trim() === "") {
-    return errorResponse("name is required");
+async function serveThumb(file: data.FileMeta, request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const width = Math.min(Math.max(Number(new URL(request.url).searchParams.get("w")) || 480, 64), 1600);
+  if (!file.content_type.startsWith("image/") || !env.IMAGES) return serveFile(file, request, env, false);
+
+  const cache = caches.default;
+  const cacheKey = new Request(`https://thumbs.healthmanager.internal/${file.id}/${width}`);
+  const hit = await cache.match(cacheKey);
+  if (hit) return hit;
+
+  const obj = await env.BUCKET.get(file.r2_key);
+  if (!obj) return errorResponse("File not found in storage", 404);
+  try {
+    const out = await env.IMAGES.input(obj.body)
+      .transform({ width, height: width, fit: "scale-down" })
+      .output({ format: "image/webp", quality: 78 });
+    const res = out.response();
+    const headers = new Headers(res.headers);
+    headers.set("Cache-Control", "private, max-age=86400");
+    headers.set("X-Content-Type-Options", "nosniff");
+    const response = new Response(res.body, { headers });
+    ctx.waitUntil(cache.put(cacheKey, response.clone()));
+    return response;
+  } catch {
+    return serveFile(file, request, env, false);
   }
-
-  const id = crypto.randomUUID();
-  await env.DB.prepare("INSERT INTO people (id, name) VALUES (?, ?)")
-    .bind(id, body.name.trim())
-    .run();
-
-  const person = await env.DB.prepare("SELECT * FROM people WHERE id = ?").bind(id).first();
-  return json(person, 201);
 }
 
-async function deletePerson(id: string, env: Env): Promise<Response> {
-  const files = await env.DB.prepare("SELECT * FROM files WHERE person_id = ?").bind(id).all();
+// ── Main handler ──
 
-  for (const file of files.results) {
-    await env.BUCKET.delete(file.r2_key as string);
-  }
-
-  await env.DB.prepare("DELETE FROM files WHERE person_id = ?").bind(id).run();
-
-  const result = await env.DB.prepare("DELETE FROM people WHERE id = ?").bind(id).run();
-
-  if (result.meta.changes === 0) {
-    return errorResponse("Person not found", 404);
-  }
-
-  return json({ success: true });
-}
-
-// ── File handlers ──
-
-async function listFiles(personId: string, env: Env): Promise<Response> {
-  const result = await env.DB.prepare(
-    "SELECT * FROM files WHERE person_id = ? ORDER BY created_at DESC"
-  )
-    .bind(personId)
-    .all();
-  return json(result.results);
-}
-
-async function uploadFile(personId: string, request: Request, env: Env): Promise<Response> {
-  const person = await env.DB.prepare("SELECT id FROM people WHERE id = ?").bind(personId).first();
-  if (!person) {
-    return errorResponse("Person not found", 404);
-  }
-
-  const formData = await request.formData();
-  const file = formData.get("file");
-
-  if (!file || !(file instanceof File)) {
-    return errorResponse("file field is required (multipart/form-data)");
-  }
-
-  const fileId = crypto.randomUUID();
-  const filename = file.name;
-  const contentType = file.type || "application/octet-stream";
-  const size = file.size;
-  const r2Key = `${personId}/${fileId}/${filename}`;
-
-  await env.BUCKET.put(r2Key, file.stream(), {
-    httpMetadata: { contentType },
-  });
-
-  await env.DB.prepare(
-    "INSERT INTO files (id, person_id, filename, content_type, size, r2_key) VALUES (?, ?, ?, ?, ?, ?)"
-  )
-    .bind(fileId, personId, filename, contentType, size, r2Key)
-    .run();
-
-  const fileMeta = await env.DB.prepare("SELECT * FROM files WHERE id = ?").bind(fileId).first();
-  return json(fileMeta, 201);
-}
-
-async function downloadFile(fileId: string, request: Request, env: Env): Promise<Response> {
-  const fileMeta = await env.DB.prepare("SELECT * FROM files WHERE id = ?").bind(fileId).first();
-  if (!fileMeta) {
-    return errorResponse("File not found", 404);
-  }
-
-  const object = await env.BUCKET.get(fileMeta.r2_key as string);
-  if (!object) {
-    return errorResponse("File not found in storage", 404);
-  }
-
-  // Use ?download=1 for force-download, otherwise inline for preview
+async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
-  const forceDownload = url.searchParams.get("download") === "1";
-  const disposition = forceDownload
-    ? `attachment; filename="${fileMeta.filename}"`
-    : `inline; filename="${fileMeta.filename}"`;
+  const req = { method: request.method, pathname: url.pathname.replace(/\/+$/, "") || "/" };
+  let p: Record<string, string> | null;
 
-  return new Response(object.body, {
-    headers: {
-      "Content-Type": fileMeta.content_type as string,
-      "Content-Disposition": disposition,
-      ...corsHeaders(),
-    },
-  });
-}
-
-async function deleteFile(fileId: string, env: Env): Promise<Response> {
-  const fileMeta = await env.DB.prepare("SELECT * FROM files WHERE id = ?").bind(fileId).first();
-  if (!fileMeta) {
-    return errorResponse("File not found", 404);
+  // MCP endpoint (API key or session).
+  if (req.pathname === "/mcp") {
+    const user = await authenticate(getTokenFromRequest(request, true), env);
+    return handleMcp(request, env, user);
   }
 
-  await env.BUCKET.delete(fileMeta.r2_key as string);
-  await env.DB.prepare("DELETE FROM files WHERE id = ?").bind(fileId).run();
+  // ── Public routes ──
+  if (matchRoute("POST", "/api/auth/register", req)) return register(request, env);
+  if (matchRoute("POST", "/api/auth/login", req)) return login(request, env);
+  if (matchRoute("POST", "/api/auth/logout", req)) return logout(request, env);
 
-  return json({ success: true });
+  // Time-limited download link
+  if ((p = matchRoute("GET", "/api/dl/:token", req))) {
+    const link = await data.getValidLink(p.token, "download", env);
+    const file = await data.getFile(link.file_id!, env);
+    return serveFile(file, request, env, url.searchParams.get("download") === "1");
+  }
+
+  // One-time upload link: PUT raw bytes
+  if ((p = matchRoute("PUT", "/api/upload/:token", req)) || (p = matchRoute("POST", "/api/upload/:token", req))) {
+    const link = await data.getValidLink(p.token, "upload", env);
+    if (!request.body) return errorResponse("request body is empty");
+    if (!(await data.markLinkUsed(link.token, env))) return errorResponse("This upload link was already used", 410);
+    let body: ReadableStream | ArrayBuffer = request.body;
+    if (!request.headers.get("Content-Length")) body = await request.arrayBuffer();
+    const file = await data.putFile(
+      {
+        person_id: link.person_id!,
+        filename: link.filename!,
+        content_type: link.content_type || request.headers.get("Content-Type"),
+        body,
+        notes: link.notes || undefined,
+      },
+      env
+    );
+    const { r2_key: _k, ...meta } = file;
+    return json({ file: meta }, 201);
+  }
+
+  // ── Protected routes ──
+  const user: AuthUser | null = await authenticate(getTokenFromRequest(request), env);
+  if (!user) return errorResponse("not authenticated", 401);
+
+  if (matchRoute("GET", "/api/auth/me", req)) return json({ user: { id: user.user_id, email: user.email } });
+
+  // API keys (browser session only, so a leaked key can't mint more keys)
+  if (req.pathname.startsWith("/api/keys") && user.via !== "session") return errorResponse("API keys can only be managed from the app", 403);
+  if (matchRoute("GET", "/api/keys", req)) return json(await listApiKeys(user.user_id, env));
+  if (matchRoute("POST", "/api/keys", req)) {
+    const body = await readJson<{ name?: string }>(request);
+    return json(await createApiKey(user.user_id, body.name || "agent", env), 201);
+  }
+  if ((p = matchRoute("DELETE", "/api/keys/:id", req))) {
+    await deleteApiKey(user.user_id, p.id, env);
+    return json({ success: true });
+  }
+
+  // People
+  if (matchRoute("GET", "/api/people", req)) return json(await data.listPeople(env));
+  if (matchRoute("POST", "/api/people", req)) return json(await data.createPerson(await readJson(request), env), 201);
+  if ((p = matchRoute("GET", "/api/people/:id", req))) return json(await data.getPerson(p.id, env));
+  if ((p = matchRoute("PATCH", "/api/people/:id", req))) return json(await data.updatePerson(p.id, await readJson(request), env));
+  if ((p = matchRoute("DELETE", "/api/people/:id", req))) return json({ success: true, ...(await data.deletePerson(p.id, env)) });
+
+  // Files
+  if ((p = matchRoute("GET", "/api/people/:personId/files", req))) {
+    await data.getPerson(p.personId, env);
+    return json((await data.listFiles({ person_id: p.personId, limit: 1000 }, env)).files);
+  }
+  if ((p = matchRoute("POST", "/api/people/:personId/files", req))) {
+    const form = await request.formData();
+    const file = form.get("file");
+    if (!file || typeof file === "string") return errorResponse("file field is required (multipart/form-data)");
+    const notes = form.get("notes");
+    return json(
+      await data.putFile(
+        { person_id: p.personId, filename: file.name, content_type: file.type, body: file, notes: typeof notes === "string" ? notes : undefined },
+        env
+      ),
+      201
+    );
+  }
+  if (matchRoute("GET", "/api/files", req)) {
+    const s = url.searchParams;
+    return json(
+      await data.listFiles(
+        {
+          person_id: s.get("person_id") || undefined,
+          query: s.get("q") || undefined,
+          type: s.get("type") || undefined,
+          sort: (s.get("sort") as data.ListFilesOptions["sort"]) || undefined,
+          limit: Number(s.get("limit")) || 1000,
+          offset: Number(s.get("offset")) || 0,
+        },
+        env
+      )
+    );
+  }
+  if ((p = matchRoute("GET", "/api/files/:fileId", req))) return json(await data.getFile(p.fileId, env));
+  if ((p = matchRoute("PATCH", "/api/files/:fileId", req))) return json(await data.updateFile(p.fileId, await readJson(request), env));
+  if ((p = matchRoute("DELETE", "/api/files/:fileId", req))) {
+    await data.deleteFile(p.fileId, env);
+    return json({ success: true });
+  }
+  if ((p = matchRoute("GET", "/api/files/:fileId/download", req))) {
+    return serveFile(await data.getFile(p.fileId, env), request, env, url.searchParams.get("download") === "1");
+  }
+  if ((p = matchRoute("GET", "/api/files/:fileId/thumb", req))) return serveThumb(await data.getFile(p.fileId, env), request, env, ctx);
+
+  return errorResponse("Not found", 404);
 }
-
-// ── Main fetch handler ──
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
-    const url = new URL(request.url);
-    const { pathname } = url;
-
-    // Handle CORS preflight
-    if (request.method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders() });
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders() });
+    const { pathname } = new URL(request.url);
+    if (!pathname.startsWith("/api/") && pathname !== "/mcp" && pathname !== "/mcp/") {
+      return env.ASSETS.fetch(request);
     }
-
-    // Only handle /api routes
-    if (!pathname.startsWith("/api/")) {
-      return errorResponse("Not found", 404);
-    }
-
-    const req = { method: request.method, pathname };
-    let params: Record<string, string> | null;
-
     try {
-      // ── Auth routes (public) ──
-      params = matchRoute("POST", "/api/auth/register", req);
-      if (params) return await register(request, env);
-
-      params = matchRoute("POST", "/api/auth/login", req);
-      if (params) return await login(request, env);
-
-      params = matchRoute("POST", "/api/auth/logout", req);
-      if (params) return await logout(request, env);
-
-      params = matchRoute("GET", "/api/auth/me", req);
-      if (params) return await getMe(request, env);
-
-      // ── Protected routes — require auth ──
-      const token = getTokenFromRequest(request);
-      const session = await getSessionUser(token, env);
-      if (!session) {
-        return errorResponse("not authenticated", 401);
-      }
-
-      // People routes
-      params = matchRoute("GET", "/api/people", req);
-      if (params) return await listPeople(env);
-
-      params = matchRoute("POST", "/api/people", req);
-      if (params) return await createPerson(request, env);
-
-      params = matchRoute("DELETE", "/api/people/:id", req);
-      if (params) return await deletePerson(params.id, env);
-
-      // File routes
-      params = matchRoute("GET", "/api/people/:personId/files", req);
-      if (params) return await listFiles(params.personId, env);
-
-      params = matchRoute("POST", "/api/people/:personId/files", req);
-      if (params) return await uploadFile(params.personId, request, env);
-
-      params = matchRoute("GET", "/api/files/:fileId/download", req);
-      if (params) return await downloadFile(params.fileId, request, env);
-
-      params = matchRoute("DELETE", "/api/files/:fileId", req);
-      if (params) return await deleteFile(params.fileId, env);
-
-      return errorResponse("Not found", 404);
+      return await route(request, env, ctx);
     } catch (err) {
+      if (err instanceof HttpError) return errorResponse(err.message, err.status);
+      console.error(err);
       const message = err instanceof Error ? err.message : "Internal server error";
       return errorResponse(message, 500);
     }

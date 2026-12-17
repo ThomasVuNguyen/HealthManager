@@ -20,8 +20,13 @@
       "bucket_name": "health-manager-files"
     }
   ],
+  // Resizes images for thumbnails and for agents reading them over MCP.
+  "images": { "binding": "IMAGES" },
   "assets": {
     "directory": "./public",
-    "not_found_handling": "single-page-application"
-  }
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "/mcp", "/mcp/"]
+  },
+  "observability": { "enabled": true }
 }

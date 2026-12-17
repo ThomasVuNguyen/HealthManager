@@ -1,3 +1,4 @@
+-- Full schema for a fresh database. Existing databases: apply migrations/ in order.
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   email TEXT NOT NULL UNIQUE,
@@ -16,6 +17,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS people (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -26,5 +28,32 @@ CREATE TABLE IF NOT EXISTS files (
   content_type TEXT NOT NULL,
   size INTEGER NOT NULL,
   r2_key TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL,
+  key_hash TEXT NOT NULL UNIQUE,
+  prefix TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_used_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS links (
+  token TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('download', 'upload')),
+  file_id TEXT,
+  person_id TEXT,
+  filename TEXT,
+  content_type TEXT,
+  notes TEXT,
+  created_by TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_files_person ON files(person_id);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
