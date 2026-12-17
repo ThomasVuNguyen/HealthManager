@@ -207,10 +207,83 @@
     $('personBarNotes').textContent = p.notes || '';
   }
 
+  // ---- pdf thumbnails: first page, rendered in the browser when the card scrolls into view ----
+  const pdfThumbCache = new Map(); // file id -> object URL of a rendered first page
+  const pdfThumbQueue = [];
+  let pdfThumbActive = 0;
+
+  const pdfThumbObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      pdfThumbObserver.unobserve(entry.target);
+      pdfThumbQueue.push(entry.target);
+    }
+    pumpPdfThumbs();
+  }, { rootMargin: '400px 0px' });
+
+  function pumpPdfThumbs() {
+    while (pdfThumbActive < 2 && pdfThumbQueue.length) {
+      const thumb = pdfThumbQueue.shift();
+      if (!thumb.isConnected) continue;
+      pdfThumbActive++;
+      renderPdfThumb(thumb)
+        .catch((err) => console.warn('pdf thumbnail failed', err))
+        .finally(() => { pdfThumbActive--; pumpPdfThumbs(); });
+    }
+  }
+
+  async function renderPdfThumb(thumb) {
+    const id = thumb.dataset.pdfId;
+    let src = pdfThumbCache.get(id);
+    if (!src) {
+      const [pdfjs, res] = await Promise.all([loadPdfjs(), fetch(`/api/files/${id}/download`)]);
+      if (!res.ok) throw new Error(`http ${res.status}`);
+      const doc = await pdfjs.getDocument({
+        data: await res.arrayBuffer(),
+        cMapUrl: `${VENDOR}/pdfjs/cmaps/`,
+        cMapPacked: true,
+        standardFontDataUrl: `${VENDOR}/pdfjs/standard_fonts/`,
+        isEvalSupported: false,
+      }).promise;
+      try {
+        const page = await doc.getPage(1);
+        const base = page.getViewport({ scale: 1 });
+        const targetWidth = Math.min(Math.max(thumb.clientWidth, 240), 600) * Math.min(window.devicePixelRatio || 1, 2);
+        const viewport = page.getViewport({ scale: targetWidth / base.width });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.floor(viewport.width);
+        canvas.height = Math.floor(viewport.height);
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.85));
+        src = URL.createObjectURL(blob);
+        pdfThumbCache.set(id, src);
+      } finally {
+        doc.destroy();
+      }
+    }
+    // The grid may have re-rendered meanwhile: fill every card showing this file.
+    document.querySelectorAll(`.thumb[data-pdf-id="${CSS.escape(id)}"]`).forEach((t) => {
+      t.replaceChildren(el('img', { src, alt: '' }));
+      delete t.dataset.pdfId;
+    });
+  }
+
   function thumbFor(f) {
     const thumb = el('div', { class: 'thumb' });
     if (kindOf(f) === 'image') {
       thumb.append(el('img', { src: `/api/files/${f.id}/thumb?w=480`, alt: '', loading: 'lazy', decoding: 'async' }));
+    } else if (kindOf(f) === 'pdf') {
+      thumb.classList.add('pdf-thumb');
+      if (pdfThumbCache.has(f.id)) {
+        thumb.append(el('img', { src: pdfThumbCache.get(f.id), alt: '' }));
+      } else {
+        thumb.append(el('span', { class: 'ext-badge', style: { '--badge': badgeColor(f) } }, '.pdf'));
+        thumb.dataset.pdfId = f.id;
+        pdfThumbObserver.observe(thumb);
+      }
     } else {
       thumb.append(el('span', { class: 'ext-badge', style: { '--badge': badgeColor(f) } }, '.' + (extOf(f.filename) || 'file')));
     }
