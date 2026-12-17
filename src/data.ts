@@ -18,6 +18,8 @@ export interface FileMeta {
   content_type: string;
   size: number;
   notes: string;
+  /** Date of the test/record itself (YYYY-MM-DD), not the upload time. */
+  record_date: string | null;
   r2_key: string;
   created_at: string;
 }
@@ -77,6 +79,21 @@ export function guessContentType(filename: string, provided?: string | null): st
   const p = (provided || "").split(";")[0].trim().toLowerCase();
   if (p && p !== "application/octet-stream") return p;
   return MIME_BY_EXT[extOf(filename)] || "application/octet-stream";
+}
+
+/** Accepts YYYY-MM-DD (or a full ISO timestamp); "" or null clears it. */
+export function normalizeRecordDate(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  const s = String(value).trim();
+  if (!s) return null;
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) throw new HttpError(400, "record_date must be YYYY-MM-DD");
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d || y < 1900 || y > 2100) {
+    throw new HttpError(400, `record_date ${s} is not a valid date`);
+  }
+  return `${m[1]}-${m[2]}-${m[3]}`;
 }
 
 function cleanFilename(name: string): string {
@@ -158,8 +175,16 @@ export interface ListFilesOptions {
   type?: string;
   limit?: number;
   offset?: number;
-  sort?: "newest" | "oldest" | "name" | "size";
+  sort?: FileSort;
+  date_from?: string;
+  date_to?: string;
+  undated?: boolean;
 }
+
+export const FILE_SORTS = ["date", "date_oldest", "newest", "oldest", "name", "size"] as const;
+export type FileSort = (typeof FILE_SORTS)[number];
+// Files without a record date sort by their upload day.
+const EFFECTIVE_DATE = "COALESCE(f.record_date, substr(f.created_at, 1, 10))";
 
 const TYPE_FILTERS: Record<string, string> = {
   pdf: "(f.content_type = 'application/pdf' OR lower(f.filename) LIKE '%.pdf')",
@@ -192,15 +217,26 @@ export async function listFiles(opts: ListFilesOptions, env: Env): Promise<{ fil
     if (!filter) throw new HttpError(400, `type must be one of: ${FILE_TYPES.join(", ")}`);
     where.push(filter);
   }
+  if (opts.date_from) {
+    where.push("f.record_date >= ?");
+    binds.push(normalizeRecordDate(opts.date_from));
+  }
+  if (opts.date_to) {
+    where.push("f.record_date <= ?");
+    binds.push(normalizeRecordDate(opts.date_to));
+  }
+  if (opts.undated) where.push("f.record_date IS NULL");
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
-  const order =
-    opts.sort === "oldest"
-      ? "f.created_at ASC"
-      : opts.sort === "name"
-        ? "lower(f.filename) ASC"
-        : opts.sort === "size"
-          ? "f.size DESC"
-          : "f.created_at DESC";
+  const orders: Record<FileSort, string> = {
+    date: `${EFFECTIVE_DATE} DESC, f.created_at DESC, lower(f.filename) ASC`,
+    date_oldest: `${EFFECTIVE_DATE} ASC, f.created_at ASC, lower(f.filename) ASC`,
+    newest: "f.created_at DESC",
+    oldest: "f.created_at ASC",
+    name: "lower(f.filename) ASC",
+    size: "f.size DESC",
+  };
+  if (opts.sort && !orders[opts.sort]) throw new HttpError(400, `sort must be one of: ${FILE_SORTS.join(", ")}`);
+  const order = orders[opts.sort || "date"];
   const limit = Math.min(Math.max(Number(opts.limit) || 100, 1), 1000);
   const offset = Math.max(Number(opts.offset) || 0, 0);
 
@@ -231,25 +267,29 @@ export async function putFile(
     content_type?: string | null;
     body: ReadableStream | ArrayBuffer | Uint8Array | string | Blob;
     notes?: string;
+    record_date?: string | null;
   },
   env: Env
 ): Promise<FileMeta> {
   const person = await getPerson(input.person_id, env);
   const filename = cleanFilename(input.filename);
   const contentType = guessContentType(filename, input.content_type);
+  const recordDate = normalizeRecordDate(input.record_date);
   const id = crypto.randomUUID();
   const r2Key = `${person.id}/${id}/${filename}`;
   const obj = await env.BUCKET.put(r2Key, input.body as ReadableStream, { httpMetadata: { contentType } });
   if (!obj) throw new HttpError(500, "Storage write failed");
-  await env.DB.prepare("INSERT INTO files (id, person_id, filename, content_type, size, r2_key, notes) VALUES (?, ?, ?, ?, ?, ?, ?)")
-    .bind(id, person.id, filename, contentType, obj.size, r2Key, (input.notes || "").slice(0, 20000))
+  await env.DB.prepare(
+    "INSERT INTO files (id, person_id, filename, content_type, size, r2_key, notes, record_date) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+  )
+    .bind(id, person.id, filename, contentType, obj.size, r2Key, (input.notes || "").slice(0, 20000), recordDate)
     .run();
   return getFile(id, env);
 }
 
 export async function updateFile(
   id: string,
-  input: { filename?: string; notes?: string; person_id?: string; content_type?: string },
+  input: { filename?: string; notes?: string; person_id?: string; content_type?: string; record_date?: string | null },
   env: Env
 ): Promise<FileMeta> {
   const file = await getFile(id, env);
@@ -275,6 +315,10 @@ export async function updateFile(
   if (input.notes !== undefined) {
     sets.push("notes = ?");
     binds.push(String(input.notes).slice(0, 20000));
+  }
+  if (input.record_date !== undefined) {
+    sets.push("record_date = ?");
+    binds.push(normalizeRecordDate(input.record_date));
   }
   if (input.person_id !== undefined) {
     const person = await getPerson(input.person_id, env);
@@ -312,6 +356,7 @@ export interface LinkRow {
   filename: string | null;
   content_type: string | null;
   notes: string | null;
+  record_date: string | null;
   created_by: string;
   expires_at: string;
   used_at: string | null;
@@ -327,9 +372,9 @@ export async function createLink(
   const minutes = Math.min(Math.max(Math.round(input.minutes) || 60, 1), 7 * 24 * 60);
   const expires_at = new Date(Date.now() + minutes * 60_000).toISOString();
   await env.DB.prepare(
-    "INSERT INTO links (token, kind, file_id, person_id, filename, content_type, notes, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "INSERT INTO links (token, kind, file_id, person_id, filename, content_type, notes, record_date, created_by, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
   )
-    .bind(token, input.kind, input.file_id, input.person_id, input.filename, input.content_type, input.notes, input.created_by, expires_at)
+    .bind(token, input.kind, input.file_id, input.person_id, input.filename, input.content_type, input.notes, input.record_date, input.created_by, expires_at)
     .run();
   // Opportunistic cleanup of expired links.
   await env.DB.prepare("DELETE FROM links WHERE expires_at < ?").bind(new Date(Date.now() - 86400_000).toISOString()).run();
@@ -354,10 +399,10 @@ export async function getOverview(env: Env) {
       `SELECT p.id, p.name, p.notes, COUNT(f.id) AS file_count, COALESCE(SUM(f.size),0) AS total_size, MAX(f.created_at) AS last_upload
        FROM people p LEFT JOIN files f ON f.person_id = p.id GROUP BY p.id ORDER BY p.created_at ASC`
     ),
-    env.DB.prepare("SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes FROM files"),
+    env.DB.prepare("SELECT COUNT(*) AS files, COALESCE(SUM(size),0) AS bytes, SUM(record_date IS NULL) AS files_without_record_date FROM files"),
     env.DB.prepare("SELECT content_type, COUNT(*) AS count FROM files GROUP BY content_type ORDER BY count DESC"),
     env.DB.prepare(
-      "SELECT f.id, f.filename, f.content_type, f.size, f.created_at, p.name AS person_name FROM files f JOIN people p ON p.id = f.person_id ORDER BY f.created_at DESC LIMIT 10"
+      "SELECT f.id, f.filename, f.content_type, f.size, f.record_date, f.created_at, p.name AS person_name FROM files f JOIN people p ON p.id = f.person_id ORDER BY f.created_at DESC LIMIT 10"
     ),
   ]);
   return {

@@ -111,6 +111,7 @@ select option { background: #111; }
 
 .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 20px; }
 .toolbar .input { max-width: 340px; padding: 9px 14px; }
+.toolbar .sort-select { width: auto; max-width: 220px; padding: 9px 38px 9px 14px; font-size: 0.85rem; }
 .toolbar .count { font-size: 0.8rem; color: var(--text-secondary); margin-left: auto; white-space: nowrap; }
 
 .person-chips { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 28px; }
@@ -167,6 +168,18 @@ select option { background: #111; }
 .file-card .note-line { font-size: 0.75rem; color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 4px; }
 .person-tag { display: inline-block; margin-top: 8px; padding: 3px 10px; font-size: 0.7rem; font-weight: 500; text-transform: lowercase; color: var(--bg); width: fit-content; }
 
+.upload-opts { display: none; align-items: center; gap: 12px; flex-wrap: wrap; margin: -20px 0 32px; font-size: 0.8rem; color: var(--text-secondary); text-transform: lowercase; }
+.upload-opts.visible { display: flex; }
+.upload-opts .input { width: auto; padding: 7px 12px; font-size: 0.85rem; }
+.upload-opts .hint { color: var(--text-faint); }
+input[type="date"] { color-scheme: dark; }
+.date-group { grid-column: 1 / -1; display: flex; align-items: baseline; gap: 10px; padding: 18px 0 2px; border-bottom: var(--border); margin-bottom: 4px; }
+.date-group:first-child { padding-top: 0; }
+.date-group h3 { font-family: var(--font-heading); font-weight: 800; font-size: 1rem; letter-spacing: -0.03em; text-transform: lowercase; }
+.date-group .n { font-size: 0.75rem; color: var(--text-faint); }
+.date-group.undated h3 { color: var(--accent-yellow); }
+.file-card .test-date { font-size: 0.78rem; font-weight: 500; color: var(--text-primary); }
+.file-card .test-date.missing { color: var(--accent-yellow); font-weight: 400; }
 .empty-state { text-align: center; padding: 80px 20px; color: var(--text-secondary); font-size: 1.1rem; text-transform: lowercase; line-height: 1.8; }
 
 /* ---------- modal ---------- */

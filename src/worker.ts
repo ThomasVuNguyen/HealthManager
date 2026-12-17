@@ -177,6 +177,7 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
         content_type: link.content_type || request.headers.get("Content-Type"),
         body,
         notes: link.notes || undefined,
+        record_date: link.record_date,
       },
       env
     );
@@ -219,9 +220,17 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
     const file = form.get("file");
     if (!file || typeof file === "string") return errorResponse("file field is required (multipart/form-data)");
     const notes = form.get("notes");
+    const recordDate = form.get("record_date");
     return json(
       await data.putFile(
-        { person_id: p.personId, filename: file.name, content_type: file.type, body: file, notes: typeof notes === "string" ? notes : undefined },
+        {
+          person_id: p.personId,
+          filename: file.name,
+          content_type: file.type,
+          body: file,
+          notes: typeof notes === "string" ? notes : undefined,
+          record_date: typeof recordDate === "string" ? recordDate : undefined,
+        },
         env
       ),
       201
@@ -236,6 +245,9 @@ async function route(request: Request, env: Env, ctx: ExecutionContext): Promise
           query: s.get("q") || undefined,
           type: s.get("type") || undefined,
           sort: (s.get("sort") as data.ListFilesOptions["sort"]) || undefined,
+          date_from: s.get("date_from") || undefined,
+          date_to: s.get("date_to") || undefined,
+          undated: s.get("undated") === "1",
           limit: Number(s.get("limit")) || 1000,
           offset: Number(s.get("offset")) || 0,
         },

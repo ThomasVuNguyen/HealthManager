@@ -15,6 +15,8 @@
   let allFiles = [];
   let selectedPersonId = null;
   let searchQuery = '';
+  let sortMode = 'date';
+  try { sortMode = localStorage.getItem('hm.sort') || 'date'; } catch {}
   let authMode = 'login';
   let editingPersonId = null;
 
@@ -40,6 +42,11 @@
   function parseDate(s) {
     // D1 stores "YYYY-MM-DD HH:MM:SS" in UTC.
     return new Date(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(' ', 'T') + 'Z');
+  }
+  /** Formats a record date (YYYY-MM-DD) without timezone shifts. */
+  function formatDay(d, opts = { month: 'short', day: 'numeric', year: 'numeric' }) {
+    const [y, m, day] = d.split('-').map(Number);
+    return new Date(y, m - 1, day).toLocaleDateString('en-US', opts).toLowerCase();
   }
   function formatDate(s) {
     return parseDate(s).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }).toLowerCase();
@@ -178,10 +185,21 @@
 
   function visibleFiles() {
     const q = searchQuery.trim().toLowerCase();
-    return allFiles.filter((f) =>
+    const files = allFiles.filter((f) =>
       (!selectedPersonId || f.person_id === selectedPersonId) &&
       (!q || f.filename.toLowerCase().includes(q) || (f.notes || '').toLowerCase().includes(q) || (f.person_name || '').toLowerCase().includes(q))
     );
+    const byName = (a, b) => a.filename.localeCompare(b.filename, undefined, { numeric: true });
+    if (sortMode === 'date' || sortMode === 'date_oldest') {
+      // Dated files by test date; files without one go last.
+      const dir = sortMode === 'date' ? -1 : 1;
+      files.sort((a, b) => {
+        if (!a.record_date || !b.record_date) return (a.record_date ? 0 : 1) - (b.record_date ? 0 : 1) || b.created_at.localeCompare(a.created_at);
+        return dir * a.record_date.localeCompare(b.record_date) || byName(a, b);
+      });
+    } else if (sortMode === 'name') files.sort(byName);
+    else files.sort((a, b) => b.created_at.localeCompare(a.created_at));
+    return files;
   }
 
   // ============================================
@@ -202,6 +220,7 @@
     const p = people.find((x) => x.id === selectedPersonId);
     $('personBar').classList.toggle('visible', !!p);
     $('uploadZone').classList.toggle('visible', !!p);
+    $('uploadOpts').classList.toggle('visible', !!p);
     if (!p) return;
     $('personBarName').textContent = p.name.toLowerCase();
     $('personBarNotes').textContent = p.notes || '';
@@ -309,10 +328,26 @@
     $('emptyState').style.display = 'none';
     grid.style.display = '';
 
+    const grouped = sortMode === 'date' || sortMode === 'date_oldest';
+    const groupKey = (f) => (f.record_date ? f.record_date.slice(0, 7) : 'none');
+    const groupCounts = new Map();
+    if (grouped) for (const f of files) groupCounts.set(groupKey(f), (groupCounts.get(groupKey(f)) || 0) + 1);
+    let lastGroup = null;
+
     for (const f of files) {
+      if (grouped && groupKey(f) !== lastGroup) {
+        lastGroup = groupKey(f);
+        const n = groupCounts.get(lastGroup);
+        grid.append(el('div', { class: 'date-group' + (lastGroup === 'none' ? ' undated' : '') },
+          el('h3', {}, lastGroup === 'none' ? 'no test date yet' : formatDay(lastGroup + '-01', { month: 'long', year: 'numeric' })),
+          el('span', { class: 'n' }, `${n} file${n === 1 ? '' : 's'}`)));
+      }
       const info = el('div', { class: 'info' },
         el('div', { class: 'filename', title: f.filename }, f.filename),
-        el('div', { class: 'meta' }, `${formatSize(f.size)} · ${formatDate(f.created_at)}`),
+        f.record_date
+          ? el('div', { class: 'test-date' }, formatDay(f.record_date))
+          : el('div', { class: 'test-date missing' }, 'no test date'),
+        el('div', { class: 'meta' }, `${formatSize(f.size)} · uploaded ${formatDate(f.created_at)}`),
         f.notes ? el('div', { class: 'note-line' }, f.notes) : null,
         !selectedPersonId ? el('span', { class: 'person-tag', style: { backgroundColor: accentFor(f.person_id) } }, (f.person_name || '').toLowerCase()) : null,
       );
@@ -327,6 +362,13 @@
   }
 
   $('searchInput').addEventListener('input', (e) => { searchQuery = e.target.value; renderFiles(); });
+  $('sortSelect').value = sortMode;
+  if (!$('sortSelect').value) { sortMode = 'date'; $('sortSelect').value = 'date'; }
+  $('sortSelect').addEventListener('change', (e) => {
+    sortMode = e.target.value;
+    try { localStorage.setItem('hm.sort', sortMode); } catch {}
+    renderFiles();
+  });
 
   // ============================================
   // upload
@@ -341,6 +383,7 @@
       $('uploadText').textContent = `uploading ${i + 1} of ${files.length}…`;
       const form = new FormData();
       form.append('file', files[i]);
+      if ($('uploadDateInput').value) form.append('record_date', $('uploadDateInput').value);
       try { await api(`/api/people/${selectedPersonId}/files`, { method: 'POST', body: form }); }
       catch (err) { failed.push(`${files[i].name}: ${err.message}`); }
     }
@@ -539,7 +582,7 @@
     history.replaceState(null, '', `?file=${encodeURIComponent(f.id)}`);
 
     $('viewerName').textContent = f.filename;
-    $('viewerSub').textContent = `${(f.person_name || '').toLowerCase()} · ${formatSize(f.size)} · ${formatDate(f.created_at)}` +
+    $('viewerSub').textContent = `${(f.person_name || '').toLowerCase()} · ${f.record_date ? 'test date ' + formatDay(f.record_date) : 'no test date'} · ${formatSize(f.size)}` +
       (viewerList.length > 1 ? ` · ${viewerIndex + 1} of ${viewerList.length}` : '');
     $('viewerOpen').href = fileUrl(f);
     $('viewerDownload').href = fileUrl(f, true);
@@ -986,6 +1029,7 @@
   function fillSidePanel(f) {
     $('fileNameInput').value = f.filename;
     $('fileNotesInput').value = f.notes || '';
+    $('fileDateInput').value = f.record_date || '';
     const sel = $('filePersonInput');
     sel.replaceChildren(...people.map((p) => el('option', { value: p.id, selected: p.id === f.person_id }, p.name)));
     $('fileStatus').textContent = '';
@@ -1003,7 +1047,12 @@
     const f = viewerFile;
     if (!f) return;
     const status = $('fileStatus');
-    const body = { filename: $('fileNameInput').value.trim(), notes: $('fileNotesInput').value, person_id: $('filePersonInput').value };
+    const body = {
+      filename: $('fileNameInput').value.trim(),
+      notes: $('fileNotesInput').value,
+      person_id: $('filePersonInput').value,
+      record_date: $('fileDateInput').value || null,
+    };
     status.className = 'status'; status.textContent = 'saving…';
     try {
       const updated = await api(`/api/files/${f.id}`, jsonOpts('PATCH', body));
@@ -1013,6 +1062,8 @@
       if (inAll && inAll !== f) Object.assign(inAll, updated);
       status.textContent = 'saved.';
       $('viewerName').textContent = f.filename;
+      $('viewerSub').textContent = `${(f.person_name || '').toLowerCase()} · ${f.record_date ? 'test date ' + formatDay(f.record_date) : 'no test date'} · ${formatSize(f.size)}` +
+        (viewerList.length > 1 ? ` · ${viewerIndex + 1} of ${viewerList.length}` : '');
       refresh().catch(() => {});
       if (kindChanged) showFile();
     } catch (err) {

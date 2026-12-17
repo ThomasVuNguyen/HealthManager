@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS files (
   size INTEGER NOT NULL,
   r2_key TEXT NOT NULL,
   notes TEXT NOT NULL DEFAULT '',
+  record_date TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -50,6 +51,7 @@ CREATE TABLE IF NOT EXISTS links (
   filename TEXT,
   content_type TEXT,
   notes TEXT,
+  record_date TEXT,
   created_by TEXT NOT NULL,
   expires_at TEXT NOT NULL,
   used_at TEXT
@@ -57,3 +59,4 @@ CREATE TABLE IF NOT EXISTS links (
 
 CREATE INDEX IF NOT EXISTS idx_files_person ON files(person_id);
 CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+CREATE INDEX IF NOT EXISTS idx_files_record_date ON files(record_date);

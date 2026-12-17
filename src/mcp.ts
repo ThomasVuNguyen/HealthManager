@@ -9,7 +9,8 @@ const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05
 const DEFAULT_MAX_CHARS = 60_000;
 
 const INSTRUCTIONS = `healthmanager stores medical files (lab results, scans, prescriptions, insurance papers, notes) for a small group of people.
-Data model: people (id, name, notes) each have files (id, filename, content_type, size, notes, created_at). Files live in storage; notes are free text you can read and write.
+Data model: people (id, name, notes) each have files (id, filename, content_type, size, notes, record_date, created_at).
+record_date is the date of the test or document itself (YYYY-MM-DD); created_at is only when it was uploaded. Always set record_date when you upload or identify a file's date; list_files with undated: true finds files still missing one. Files live in storage; notes are free text you can read and write.
 Start with get_overview. Use list_files to find files (filter by person, type or a search query), read_file to read one (PDFs, spreadsheets, Word docs and text come back as text; images come back as images), and update_file / update_person to keep notes.
 Anywhere a person_id is asked for you may pass the person's exact name instead.
 To add a file: upload_file with text, content_base64 or source_url; or, for a file on your machine, create_upload_link and PUT the bytes to it with curl.
@@ -36,6 +37,9 @@ const int = (description: string, extra: Json = {}) => ({ type: "integer", descr
 const obj = (properties: Json, required: string[] = []) => ({ type: "object", properties, required, additionalProperties: false });
 
 const PERSON_ID = str("The person's ID, or their exact name (case-insensitive).");
+const RECORD_DATE = str(
+  "Date of the test/record itself as YYYY-MM-DD (e.g. the exam, collection or report date shown in the document), NOT the upload date. Use an empty string to clear it."
+);
 const READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const EDIT = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -133,12 +137,18 @@ const TOOLS: Tool[] = [
     name: "list_files",
     title: "List / search files",
     description:
-      "List or search files, newest first by default. Filter by person, by type, or by a query matched against filename, file notes and person name. Paginate with limit/offset.",
+      "List or search files, by record date (newest first) by default. Filter by person, type, record-date range, missing record date, or a query matched against filename, file notes and person name. Paginate with limit/offset.",
     inputSchema: obj({
       person_id: PERSON_ID,
       query: str("Text to search for in filenames, notes and person names"),
       type: str("Only files of this kind", { enum: data.FILE_TYPES }),
-      sort: str("Order", { enum: ["newest", "oldest", "name", "size"] }),
+      date_from: str("Only files with record_date on or after this date (YYYY-MM-DD)"),
+      date_to: str("Only files with record_date on or before this date (YYYY-MM-DD)"),
+      undated: { type: "boolean", description: "Only files that have no record_date yet" },
+      sort: str(
+        "Order. date (default): by record date, newest first (undated files use their upload day); date_oldest; newest/oldest: by upload time; name; size",
+        { enum: [...data.FILE_SORTS] }
+      ),
       limit: int("Max files to return (1-1000, default 100)"),
       offset: int("Skip this many files (for paging)"),
     }),
@@ -152,6 +162,9 @@ const TOOLS: Tool[] = [
           query: argStr(a, "query"),
           type: argStr(a, "type"),
           sort: argStr(a, "sort") as data.ListFilesOptions["sort"],
+          date_from: argStr(a, "date_from"),
+          date_to: argStr(a, "date_to"),
+          undated: a.undated === true,
           limit: a.limit as number,
           offset: a.offset as number,
         },
@@ -163,7 +176,7 @@ const TOOLS: Tool[] = [
   {
     name: "get_file",
     title: "Get file details",
-    description: "Get one file's details (name, person, type, size, notes, upload date) without its content.",
+    description: "Get one file's details (name, person, type, size, notes, record date, upload date) without its content.",
     inputSchema: obj({ file_id: str("The file's ID") }, ["file_id"]),
     annotations: READ,
     handler: async (a, { env, origin }) => ok({ file: publicFile(await data.getFile(argStr(a, "file_id")!, env), origin) }),
@@ -229,6 +242,7 @@ const TOOLS: Tool[] = [
         source_url: str("Public http(s) URL to download the file from"),
         content_type: str("MIME type. Default: guessed from the filename."),
         notes: str("Optional notes about the file (what it is, dates, findings)"),
+        record_date: RECORD_DATE,
       },
       ["person_id", "filename"]
     ),
@@ -250,7 +264,14 @@ const TOOLS: Tool[] = [
         body = new Uint8Array(await res.arrayBuffer());
       }
       const file = await data.putFile(
-        { person_id: person.id, filename: argStr(a, "filename")!, content_type: contentType, body, notes: argStr(a, "notes") },
+        {
+          person_id: person.id,
+          filename: argStr(a, "filename")!,
+          content_type: contentType,
+          body,
+          notes: argStr(a, "notes"),
+          record_date: argStr(a, "record_date"),
+        },
         env
       );
       return ok({ file: publicFile(file, origin) });
@@ -267,6 +288,7 @@ const TOOLS: Tool[] = [
         filename: str("File name to store, including extension"),
         content_type: str("MIME type. Default: guessed from the filename."),
         notes: str("Optional notes to attach to the file"),
+        record_date: RECORD_DATE,
         expires_minutes: int("Minutes until the link expires (1-1440, default 30)"),
       },
       ["person_id", "filename"]
@@ -283,6 +305,7 @@ const TOOLS: Tool[] = [
           filename,
           content_type: argStr(a, "content_type") || null,
           notes: argStr(a, "notes") || null,
+          record_date: data.normalizeRecordDate(argStr(a, "record_date")),
           created_by: user.user_id,
           minutes: Math.min(Number(a.expires_minutes) || 30, 1440),
         },
@@ -319,6 +342,7 @@ const TOOLS: Tool[] = [
           filename: null,
           content_type: null,
           notes: null,
+          record_date: null,
           created_by: user.user_id,
           minutes: Math.min(Number(a.expires_minutes) || 15, 1440),
         },
@@ -331,7 +355,7 @@ const TOOLS: Tool[] = [
     name: "update_file",
     title: "Update file",
     description:
-      "Rename a file, replace its notes, change its content type, or move it to another person. Fields left out stay as they are. To add to notes, read them first and send the full new text.",
+      "Rename a file, set its record date, replace its notes, change its content type, or move it to another person. Fields left out stay as they are. To add to notes, read them first and send the full new text.",
     inputSchema: obj(
       {
         file_id: str("The file's ID"),
@@ -339,6 +363,7 @@ const TOOLS: Tool[] = [
         notes: str("New notes (replaces the old notes)"),
         person_id: str("Move the file to this person (ID or exact name)"),
         content_type: str("New MIME type"),
+        record_date: RECORD_DATE,
       },
       ["file_id"]
     ),
@@ -348,7 +373,13 @@ const TOOLS: Tool[] = [
       const person = personArg ? await data.resolvePerson(personArg, env) : undefined;
       const file = await data.updateFile(
         argStr(a, "file_id")!,
-        { filename: argStr(a, "filename"), notes: argStr(a, "notes"), person_id: person?.id, content_type: argStr(a, "content_type") },
+        {
+          filename: argStr(a, "filename"),
+          notes: argStr(a, "notes"),
+          person_id: person?.id,
+          content_type: argStr(a, "content_type"),
+          record_date: argStr(a, "record_date"),
+        },
         env
       );
       return ok({ file: publicFile(file, origin) });

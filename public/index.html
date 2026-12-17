@@ -59,10 +59,21 @@
       <span class="upload-icon">↑</span>
       <p id="uploadText">drag files here or click to upload.</p>
     </div>
+    <div class="upload-opts" id="uploadOpts">
+      <label for="uploadDateInput">test date for new uploads</label>
+      <input class="input" type="date" id="uploadDateInput" />
+      <span class="hint">optional · you can also set it per file later</span>
+    </div>
     <input type="file" hidden id="fileInput" multiple />
 
     <div class="toolbar" id="toolbar">
       <input class="input" type="search" id="searchInput" placeholder="search files and notes" />
+      <select class="input sort-select" id="sortSelect" aria-label="sort files">
+        <option value="date">test date · newest</option>
+        <option value="date_oldest">test date · oldest</option>
+        <option value="newest">upload date · newest</option>
+        <option value="name">name</option>
+      </select>
       <span class="count" id="fileCount"></span>
     </div>
 
@@ -142,6 +153,10 @@
           <div class="field">
             <label for="fileNameInput">file name</label>
             <input id="fileNameInput" autocomplete="off" required />
+          </div>
+          <div class="field">
+            <label for="fileDateInput">test date</label>
+            <input type="date" id="fileDateInput" />
           </div>
           <div class="field">
             <label for="filePersonInput">person</label>
